@@ -114,7 +114,7 @@ Temu-In/
 ## 6. Cara Menjalankan di Laptop (Setup Awal)
 
 ```bash
-# 1. Clone repository (ganti URL dengan link repo GitHub tim)
+# 1. Clone repository 
 git clone [<URL_REPO_GITHUB_TIM>](https://github.com/hran07/Temu-In.git)
 cd temu-in
 
