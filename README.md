@@ -115,7 +115,7 @@ Temu-In/
 
 ```bash
 # 1. Clone repository (ganti URL dengan link repo GitHub tim)
-git clone <URL_REPO_GITHUB_TIM>
+git clone [<URL_REPO_GITHUB_TIM>](https://github.com/hran07/Temu-In.git)
 cd temu-in
 
 # 2. Jalankan Backend
