@@ -1,52 +1,12 @@
 -- =====================================================================
--- Temu.in (Lost & Found UMM) - Database schema (Supabase / PostgreSQL)
--- Tables: admins, dummy_users, items, handovers, status_logs
--- Run in Supabase: SQL Editor -> New query -> paste -> Run
---
--- Naming: everything is English except official Indonesian terms that stay
--- as they are (KTM, KTP, NIM).
---
--- Already ran an older version of this schema? Run the RESET block below
--- first (it deletes all data), then run the rest of the file.
---
--- Changes in this version:
---   * remove_item(): admin removes a Found/Lost item from the dashboard
---     (status -> rejected), so old items do not stay there forever.
---   * handovers.claimant_nim is now required (admin types it on the
---     "Buat Laporan Barang Diambil" form).
---   * admin_create_found_item(): staff enters an item that was handed over
---     directly (no web report). It is published immediately as 'found'.
---   * Staff-entered items can only be 'found' (constraint).
---   * Item ID generator no longer truncates after 999 items per year.
+-- TEMU.IN - CAMPUS LOST & FOUND
+-- DATABASE SCHEMA: SUPABASE / POSTGRESQL
+-- Fresh database installation
 -- =====================================================================
--- ---------------------------------------------------------------------
--- 0. RESET (optional, uncomment only when you want to start over)
--- ---------------------------------------------------------------------
--- drop view if exists dashboard_items, admin_items, admin_claimed_items, admin_status_logs;
--- drop table if exists status_logs, handovers, items, dummy_users, admins cascade;
--- drop function if exists claim_item(text, text, text, text, text, bigint);
--- drop function if exists admin_create_found_item(text, text, text[], text, timestamptz, bigint);
--- drop function if exists publish_item(text, bigint);
--- drop function if exists reject_item(text, bigint);
--- drop function if exists remove_item(text, bigint);
--- drop function if exists mark_item_found(text, bigint);
--- drop function if exists expire_pending_reports();
--- drop function if exists items_before_write();
--- drop function if exists items_after_insert();
--- drop sequence if exists items_seq;
--- drop type if exists item_status, report_type;
--- ---------------------------------------------------------------------
--- 1. Enum types
--- ---------------------------------------------------------------------
--- pending  : waiting for admin verification (not shown anywhere public)
--- lost     : published lost report (UI label "Hilang" / "Dicari")
--- found    : published found item (UI label "Ditemukan")
--- claimed  : handed over to the owner (UI label "Diambil")
--- expired  : found report that stayed pending for more than 7 days
--- rejected : admin pressed "Tolak" on a pending report, OR removed a
---            Found/Lost item from the dashboard ("Hapus"). Kept in the
---            database, hidden from every page except the Status Log
-create type item_status as enum (
+-- =====================================================================
+-- 1. ENUM TYPES
+-- =====================================================================
+CREATE TYPE item_status AS ENUM (
     'pending',
     'lost',
     'found',
@@ -54,305 +14,372 @@ create type item_status as enum (
     'expired',
     'rejected'
 );
--- where an entry came from: a found report or a lost report
-create type report_type as enum ('found', 'lost');
--- ---------------------------------------------------------------------
--- 2. admins (staff accounts)
--- ---------------------------------------------------------------------
-create table admins (
-    id bigint generated always as identity primary key,
-    username text not null unique,
-    name text not null,
-    phone text,
-    password_hash text not null,
-    role text not null default 'Admin' check (role = 'Admin'),
-    created_at timestamptz not null default now()
+CREATE TYPE report_type AS ENUM ('found', 'lost');
+-- =====================================================================
+-- 2. ADMINS
+-- =====================================================================
+CREATE TABLE admins (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    name TEXT NOT NULL,
+    phone TEXT,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'Admin' CHECK (role = 'Admin'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
--- ---------------------------------------------------------------------
--- 3. dummy_users (mock students, stand-in for real campus data)
--- ---------------------------------------------------------------------
-create table dummy_users (
-    id bigint generated always as identity primary key,
-    name text not null,
-    nim text not null unique,
-    -- PIC, stored as a hash
-    password_hash text not null,
-    role text not null default 'Student' check (role = 'Student'),
-    created_at timestamptz not null default now()
+-- =====================================================================
+-- 3. DUMMY USERS
+-- =====================================================================
+CREATE TABLE dummy_users (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name TEXT NOT NULL,
+    nim TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'Student' CHECK (role = 'Student'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
--- ---------------------------------------------------------------------
--- 4. items (found + lost reports in one table; the ID stays the same
---    when the status changes)
--- ---------------------------------------------------------------------
-create sequence items_seq;
-create table items (
-    -- ID shown on every page, e.g. TM-26001 (TM + 2-digit year + running
-    -- number, at least 3 digits). Generated automatically, never changes.
-    id text primary key default (
-        'TM-' || to_char(now(), 'YY') || to_char(nextval('items_seq'), 'FM000')
+-- =====================================================================
+-- 4. ITEMS
+-- =====================================================================
+CREATE SEQUENCE items_seq;
+CREATE TABLE items (
+    id TEXT PRIMARY KEY DEFAULT (
+        'TM-' || TO_CHAR(NOW(), 'YY') || TO_CHAR(NEXTVAL('items_seq'), 'FM000')
     ),
-    status item_status not null default 'pending',
-    -- where the entry came from (stays the same when lost becomes found)
-    report_type report_type not null,
-    item_name text not null,
-    -- free text about the item, e.g. "KTM atas nama Wahyu"
-    description text,
-    -- up to 3 photo URLs from Supabase Storage (each file max 2 MB,
-    -- checked by the backend)
-    photo_urls text [] not null default '{}',
-    -- place where it was found / lost
-    location text,
-    -- date AND time of the incident / when it was found
-    -- (form auto-fills it, the user may change it)
-    occurred_at timestamptz not null default now(),
-    -- reporter data comes from the logged-in user's account.
-    -- Both stay empty when staff entered the item directly
-    -- ("Petugas" / "-" is shown by the admin_items view)
-    reporter_name text,
-    reporter_phone text,
-    -- creator of a lost report
-    owner_id bigint references dummy_users(id) on delete restrict,
-    -- creator of a found report (empty if handed over directly to staff)
-    finder_id bigint references dummy_users(id) on delete restrict,
-    -- filled when the entry was entered by staff (direct handover)
-    created_by_admin_id bigint references admins(id) on delete restrict,
-    -- set automatically the first time the item becomes lost/found
-    -- ("published since ...")
-    published_at timestamptz,
-    created_at timestamptz not null default now(),
-    updated_at timestamptz not null default now(),
-    constraint max_three_photos check (cardinality(photo_urls) <= 3),
-    -- a report made by a user needs a contact number
-    constraint user_report_requires_phone check (
-        created_by_admin_id is not null
-        or reporter_phone is not null
+    status item_status NOT NULL DEFAULT 'pending',
+    -- Original report category; does not change.
+    report_type report_type NOT NULL,
+    item_name TEXT NOT NULL,
+    description TEXT,
+    -- Maximum 3 item photos.
+    photo_urls TEXT [] NOT NULL DEFAULT '{}',
+    location TEXT,
+    occurred_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    -- Reporter information.
+    reporter_name TEXT,
+    reporter_phone TEXT,
+    -- Student who lost the item.
+    owner_id BIGINT REFERENCES dummy_users(id) ON DELETE RESTRICT,
+    -- Student who found the item.
+    -- NULL when reported directly to staff.
+    finder_id BIGINT REFERENCES dummy_users(id) ON DELETE RESTRICT,
+    -- Admin who entered the report directly.
+    created_by_admin_id BIGINT REFERENCES admins(id) ON DELETE RESTRICT,
+    published_at TIMESTAMPTZ,
+    -- Reason for rejection or removal.
+    rejection_reason TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT max_three_item_photos CHECK (CARDINALITY(photo_urls) <= 3),
+    -- Student reports require contact information.
+    CONSTRAINT student_report_requires_phone CHECK (
+        created_by_admin_id IS NOT NULL
+        OR reporter_phone IS NOT NULL
     ),
-    -- a lost report always has an owner
-    constraint lost_report_requires_owner check (
+    -- Lost report needs an owner unless entered by admin.
+    CONSTRAINT lost_report_requires_owner CHECK (
         report_type <> 'lost'
-        or owner_id is not null
+        OR owner_id IS NOT NULL
+        OR created_by_admin_id IS NOT NULL
     ),
-    -- a found report has a finder, unless staff entered it
-    constraint found_report_requires_finder check (
+    -- Found report needs a finder unless entered by admin.
+    CONSTRAINT found_report_requires_finder CHECK (
         report_type <> 'found'
-        or finder_id is not null
-        or created_by_admin_id is not null
+        OR finder_id IS NOT NULL
+        OR created_by_admin_id IS NOT NULL
     ),
-    constraint owner_only_for_lost check (
-        owner_id is null
-        or report_type = 'lost'
+    CONSTRAINT owner_only_for_lost CHECK (
+        owner_id IS NULL
+        OR report_type = 'lost'
     ),
-    constraint finder_only_for_found check (
-        finder_id is null
-        or report_type = 'found'
-    ),
-    -- staff only enter items that were handed over to them, so they are
-    -- always found items (a lost report needs a student owner)
-    constraint admin_entry_is_found check (
-        created_by_admin_id is null
-        or report_type = 'found'
+    CONSTRAINT finder_only_for_found CHECK (
+        finder_id IS NULL
+        OR report_type = 'found'
     )
 );
-create index items_status_idx on items (status);
-create index items_owner_idx on items (owner_id);
-create index items_finder_idx on items (finder_id);
--- ---------------------------------------------------------------------
--- 5. handovers (one per item, created when "Buat Laporan Barang Diambil"
---    is submitted from the admin item detail page)
--- ---------------------------------------------------------------------
-create table handovers (
-    id bigint generated always as identity primary key,
-    item_id text not null unique references items(id) on delete restrict,
-    claimant_name text not null,
-    -- typed by the admin on the form
-    claimant_nim text not null,
-    claimant_phone text not null,
-    -- optional photo of the claimant's KTM/KTP (JPG, PNG, WEBP).
-    -- Not required: the lost item itself may be the KTM/KTP.
-    -- (The "Identitas" text on the detail page is items.description.)
-    id_photo_url text,
-    admin_id bigint not null references admins(id) on delete restrict,
-    handed_over_at timestamptz not null default now()
+CREATE INDEX items_status_idx ON items(status);
+CREATE INDEX items_owner_idx ON items(owner_id);
+CREATE INDEX items_finder_idx ON items(finder_id);
+CREATE INDEX items_created_at_idx ON items(created_at DESC);
+-- =====================================================================
+-- 5. HANDOVERS
+-- =====================================================================
+CREATE TABLE handovers (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    item_id TEXT NOT NULL UNIQUE REFERENCES items(id) ON DELETE RESTRICT,
+    claimant_name TEXT NOT NULL,
+    claimant_nim TEXT NOT NULL,
+    claimant_phone TEXT NOT NULL,
+    -- Maximum 1 optional KTM/KTP photo.
+    -- Separate from item photo_urls.
+    id_photo_url TEXT,
+    admin_id BIGINT NOT NULL REFERENCES admins(id) ON DELETE RESTRICT,
+    handed_over_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
--- ---------------------------------------------------------------------
--- 6. status_logs (audit trail, shown on the admin "Status Log" page)
--- ---------------------------------------------------------------------
-create table status_logs (
-    id bigint generated always as identity primary key,
-    item_id text not null references items(id) on delete restrict,
-    -- empty when the entry is first created
+-- =====================================================================
+-- 6. STATUS LOGS
+-- =====================================================================
+CREATE TABLE status_logs (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE RESTRICT,
     old_status item_status,
-    new_status item_status not null,
-    -- empty if made by a user or changed automatically by the system (expired)
-    admin_id bigint references admins(id) on delete restrict,
-    changed_at timestamptz not null default now()
+    new_status item_status NOT NULL,
+    -- NULL for student creation and automatic system changes.
+    admin_id BIGINT REFERENCES admins(id) ON DELETE RESTRICT,
+    change_reason TEXT,
+    changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-create index status_logs_item_idx on status_logs (item_id);
-create index status_logs_changed_at_idx on status_logs (changed_at desc);
--- ---------------------------------------------------------------------
--- 7. Triggers on items
--- ---------------------------------------------------------------------
--- 7a. keep updated_at fresh and fill published_at the first time the item
---     is lost/found (also covers items entered directly by staff)
-create or replace function items_before_write() returns trigger language plpgsql as $$ begin new.updated_at = now();
-if new.status in ('found', 'lost')
-and new.published_at is null then new.published_at = now();
-end if;
-return new;
-end;
+CREATE INDEX status_logs_item_idx ON status_logs(item_id);
+CREATE INDEX status_logs_changed_at_idx ON status_logs(changed_at DESC);
+-- =====================================================================
+-- 7. TRIGGERS
+-- =====================================================================
+-- 7A. Automatically update timestamps.
+CREATE OR REPLACE FUNCTION items_before_write() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN NEW.updated_at := NOW();
+IF NEW.status IN ('found', 'lost')
+AND NEW.published_at IS NULL THEN NEW.published_at := NOW();
+END IF;
+RETURN NEW;
+END;
 $$;
-create trigger items_before_write_trg before
-insert
-    or
-update on items for each row execute function items_before_write();
--- 7b. first log row when an entry is created (old_status stays empty).
---     For staff-entered items the log shows the admin name and status found.
-create or replace function items_after_insert() returns trigger language plpgsql as $$ begin
-insert into status_logs (item_id, old_status, new_status, admin_id)
-values (
-        new.id,
-        null,
-        new.status,
-        new.created_by_admin_id
+CREATE TRIGGER items_before_write_trg BEFORE
+INSERT
+    OR
+UPDATE ON items FOR EACH ROW EXECUTE FUNCTION items_before_write();
+-- 7B. Automatically create the initial status log.
+CREATE OR REPLACE FUNCTION items_after_insert() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN
+INSERT INTO status_logs (
+        item_id,
+        old_status,
+        new_status,
+        admin_id
+    )
+VALUES (
+        NEW.id,
+        NULL,
+        NEW.status,
+        NEW.created_by_admin_id
     );
-return new;
-end;
+RETURN NEW;
+END;
 $$;
-create trigger items_after_insert_trg
-after
-insert on items for each row execute function items_after_insert();
--- ---------------------------------------------------------------------
--- 8. Status functions (each runs in one transaction and writes the log)
---    Called from the backend: supabase.rpc('function_name', {...})
--- ---------------------------------------------------------------------
--- 8a. Publish ("Publikasikan", with a confirmation pop-up in the UI):
---     pending -> found (found report) or lost (lost report)
-create or replace function publish_item(p_item_id text, p_admin_id bigint) returns void language plpgsql as $$
-declare v_status item_status;
+CREATE TRIGGER items_after_insert_trg
+AFTER
+INSERT ON items FOR EACH ROW EXECUTE FUNCTION items_after_insert();
+-- =====================================================================
+-- 8. WORKFLOW FUNCTIONS
+-- =====================================================================
+-- 8A. PUBLISH ITEM
+-- pending -> found / lost
+CREATE OR REPLACE FUNCTION publish_item(p_item_id TEXT, p_admin_id BIGINT) RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE v_status item_status;
 v_type report_type;
 v_new item_status;
-begin
-select status,
-    report_type into v_status,
+BEGIN
+SELECT status,
+    report_type INTO v_status,
     v_type
-from items
-where id = p_item_id for
-update;
-if not found then raise exception 'Item % not found',
+FROM items
+WHERE id = p_item_id FOR
+UPDATE;
+IF NOT FOUND THEN RAISE EXCEPTION 'Item % not found',
 p_item_id;
-end if;
-if v_status <> 'pending' then raise exception 'Item % has status %, only Pending items can be published',
-p_item_id,
-v_status;
-end if;
-v_new := case
-    when v_type = 'found' then 'found'::item_status
-    else 'lost'::item_status
-end;
-update items
-set status = v_new
-where id = p_item_id;
-insert into status_logs (item_id, old_status, new_status, admin_id)
-values (p_item_id, v_status, v_new, p_admin_id);
-end;
+END IF;
+IF v_status <> 'pending' THEN RAISE EXCEPTION 'Only pending items can be published';
+END IF;
+v_new := CASE
+    WHEN v_type = 'found' THEN 'found'::item_status
+    ELSE 'lost'::item_status
+END;
+UPDATE items
+SET status = v_new
+WHERE id = p_item_id;
+INSERT INTO status_logs (
+        item_id,
+        old_status,
+        new_status,
+        admin_id
+    )
+VALUES (
+        p_item_id,
+        v_status,
+        v_new,
+        p_admin_id
+    );
+END;
 $$;
--- 8b. Reject ("Tolak"): pending -> rejected. The row is kept, hidden from
---     every page, and only visible in the Status Log.
-create or replace function reject_item(p_item_id text, p_admin_id bigint) returns void language plpgsql as $$
-declare v_status item_status;
-begin
-select status into v_status
-from items
-where id = p_item_id for
-update;
-if not found then raise exception 'Item % not found',
+-- 8B. REJECT PENDING REPORT
+-- pending -> rejected
+-- The report remains visible to its owner.
+CREATE OR REPLACE FUNCTION reject_item(
+        p_item_id TEXT,
+        p_admin_id BIGINT,
+        p_reason TEXT
+    ) RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE v_status item_status;
+v_reason TEXT;
+BEGIN v_reason := NULLIF(TRIM(p_reason), '');
+SELECT status INTO v_status
+FROM items
+WHERE id = p_item_id FOR
+UPDATE;
+IF NOT FOUND THEN RAISE EXCEPTION 'Item % not found',
 p_item_id;
-end if;
-if v_status <> 'pending' then raise exception 'Item % has status %, only Pending items can be rejected',
-p_item_id,
-v_status;
-end if;
-update items
-set status = 'rejected'
-where id = p_item_id;
-insert into status_logs (item_id, old_status, new_status, admin_id)
-values (p_item_id, v_status, 'rejected', p_admin_id);
-end;
+END IF;
+IF v_status <> 'pending' THEN RAISE EXCEPTION 'Only pending items can be rejected';
+END IF;
+UPDATE items
+SET status = 'rejected',
+    rejection_reason = v_reason
+WHERE id = p_item_id;
+INSERT INTO status_logs (
+        item_id,
+        old_status,
+        new_status,
+        admin_id,
+        change_reason
+    )
+VALUES (
+        p_item_id,
+        v_status,
+        'rejected',
+        p_admin_id,
+        v_reason
+    );
+END;
 $$;
--- 8c. Remove from dashboard ("Hapus", with a confirmation pop-up in the UI):
---     found/lost -> rejected. Used for items that stay too long or should
---     not be listed anymore. Marking them 'claimed' instead would be wrong,
---     because nobody picked them up. The row is kept and is only visible in
---     the Status Log. Claimed items cannot be removed.
-create or replace function remove_item(p_item_id text, p_admin_id bigint) returns void language plpgsql as $$
-declare v_status item_status;
-begin
-select status into v_status
-from items
-where id = p_item_id for
-update;
-if not found then raise exception 'Item % not found',
+-- 8C. REMOVE ITEM FROM DASHBOARD
+-- found / lost -> rejected
+-- Reason is mandatory.
+CREATE OR REPLACE FUNCTION remove_item(
+        p_item_id TEXT,
+        p_admin_id BIGINT,
+        p_reason TEXT
+    ) RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE v_status item_status;
+v_reason TEXT;
+BEGIN v_reason := NULLIF(TRIM(p_reason), '');
+IF v_reason IS NULL THEN RAISE EXCEPTION 'Removal reason is required';
+END IF;
+SELECT status INTO v_status
+FROM items
+WHERE id = p_item_id FOR
+UPDATE;
+IF NOT FOUND THEN RAISE EXCEPTION 'Item % not found',
 p_item_id;
-end if;
-if v_status not in ('found', 'lost') then raise exception 'Item % has status %, only Found or Lost items can be removed',
-p_item_id,
-v_status;
-end if;
-update items
-set status = 'rejected'
-where id = p_item_id;
-insert into status_logs (item_id, old_status, new_status, admin_id)
-values (p_item_id, v_status, 'rejected', p_admin_id);
-end;
+END IF;
+IF v_status NOT IN ('found', 'lost') THEN RAISE EXCEPTION 'Only found/lost items can be removed';
+END IF;
+UPDATE items
+SET status = 'rejected',
+    rejection_reason = v_reason
+WHERE id = p_item_id;
+INSERT INTO status_logs (
+        item_id,
+        old_status,
+        new_status,
+        admin_id,
+        change_reason
+    )
+VALUES (
+        p_item_id,
+        v_status,
+        'rejected',
+        p_admin_id,
+        v_reason
+    );
+END;
 $$;
--- 8d. Change status Lost -> Found (button on the admin item detail page)
-create or replace function mark_item_found(p_item_id text, p_admin_id bigint) returns void language plpgsql as $$
-declare v_status item_status;
-begin
-select status into v_status
-from items
-where id = p_item_id for
-update;
-if not found then raise exception 'Item % not found',
+-- 8D. MARK ITEM FOUND
+-- lost -> found
+CREATE OR REPLACE FUNCTION mark_item_found(p_item_id TEXT, p_admin_id BIGINT) RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE v_status item_status;
+BEGIN
+SELECT status INTO v_status
+FROM items
+WHERE id = p_item_id FOR
+UPDATE;
+IF NOT FOUND THEN RAISE EXCEPTION 'Item % not found',
 p_item_id;
-end if;
-if v_status <> 'lost' then raise exception 'Item % has status %, only Lost items can be changed to Found',
-p_item_id,
-v_status;
-end if;
-update items
-set status = 'found'
-where id = p_item_id;
-insert into status_logs (item_id, old_status, new_status, admin_id)
-values (p_item_id, v_status, 'found', p_admin_id);
-end;
+END IF;
+IF v_status <> 'lost' THEN RAISE EXCEPTION 'Only lost items can be changed to found';
+END IF;
+UPDATE items
+SET status = 'found'
+WHERE id = p_item_id;
+INSERT INTO status_logs (
+        item_id,
+        old_status,
+        new_status,
+        admin_id
+    )
+VALUES (
+        p_item_id,
+        v_status,
+        'found',
+        p_admin_id
+    );
+END;
 $$;
--- 8e. Change status Found -> Claimed ("Buat Laporan Barang Diambil" form).
---     Records the claimant + sets the status + writes the log.
---     Only p_id_photo_url may be null. NIM is typed by the admin; for a
---     claimant without NIM (e.g. KTP holder) the backend sends '-'.
-create or replace function claim_item(
-        p_item_id text,
-        p_claimant_name text,
-        p_claimant_phone text,
-        p_claimant_nim text,
-        p_id_photo_url text,
-        p_admin_id bigint
-    ) returns void language plpgsql as $$
-declare v_status item_status;
-begin
-select status into v_status
-from items
-where id = p_item_id for
-update;
-if not found then raise exception 'Item % not found',
+-- 8E. MARK ITEM LOST
+-- found -> lost
+CREATE OR REPLACE FUNCTION mark_item_lost(p_item_id TEXT, p_admin_id BIGINT) RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE v_status item_status;
+BEGIN
+SELECT status INTO v_status
+FROM items
+WHERE id = p_item_id FOR
+UPDATE;
+IF NOT FOUND THEN RAISE EXCEPTION 'Item % not found',
 p_item_id;
-end if;
-if v_status <> 'found' then raise exception 'Item % has status %, only Found items can be claimed',
-p_item_id,
-v_status;
-end if;
-insert into handovers (
+END IF;
+IF v_status <> 'found' THEN RAISE EXCEPTION 'Only found items can be changed to lost';
+END IF;
+UPDATE items
+SET status = 'lost'
+WHERE id = p_item_id;
+INSERT INTO status_logs (
+        item_id,
+        old_status,
+        new_status,
+        admin_id
+    )
+VALUES (
+        p_item_id,
+        v_status,
+        'lost',
+        p_admin_id
+    );
+END;
+$$;
+-- 8F. CLAIM ITEM / HANDOVER
+-- found -> claimed
+-- Lost items cannot be claimed directly.
+CREATE OR REPLACE FUNCTION claim_item(
+        p_item_id TEXT,
+        p_claimant_name TEXT,
+        p_claimant_nim TEXT,
+        p_claimant_phone TEXT,
+        p_id_photo_url TEXT,
+        p_admin_id BIGINT
+    ) RETURNS VOID LANGUAGE plpgsql AS $$
+DECLARE v_status item_status;
+BEGIN IF NULLIF(TRIM(p_claimant_name), '') IS NULL THEN RAISE EXCEPTION 'Claimant name is required';
+END IF;
+IF NULLIF(TRIM(p_claimant_nim), '') IS NULL THEN RAISE EXCEPTION 'Claimant NIM is required';
+END IF;
+IF NULLIF(TRIM(p_claimant_phone), '') IS NULL THEN RAISE EXCEPTION 'Claimant phone is required';
+END IF;
+SELECT status INTO v_status
+FROM items
+WHERE id = p_item_id FOR
+UPDATE;
+IF NOT FOUND THEN RAISE EXCEPTION 'Item % not found',
+p_item_id;
+END IF;
+IF v_status <> 'found' THEN RAISE EXCEPTION 'Only found items can be claimed';
+END IF;
+INSERT INTO handovers (
         item_id,
         claimant_name,
         claimant_nim,
@@ -360,38 +387,67 @@ insert into handovers (
         id_photo_url,
         admin_id
     )
-values (
+VALUES (
         p_item_id,
-        p_claimant_name,
-        p_claimant_nim,
-        p_claimant_phone,
+        TRIM(p_claimant_name),
+        TRIM(p_claimant_nim),
+        TRIM(p_claimant_phone),
         p_id_photo_url,
         p_admin_id
     );
-update items
-set status = 'claimed'
-where id = p_item_id;
-insert into status_logs (item_id, old_status, new_status, admin_id)
-values (p_item_id, v_status, 'claimed', p_admin_id);
-end;
+UPDATE items
+SET status = 'claimed'
+WHERE id = p_item_id;
+INSERT INTO status_logs (
+        item_id,
+        old_status,
+        new_status,
+        admin_id
+    )
+VALUES (
+        p_item_id,
+        v_status,
+        'claimed',
+        p_admin_id
+    );
+END;
 $$;
--- 8f. Staff creates an item directly ("Tambah Laporan" on Dashboard Admin).
---     For items handed to staff in person, without any web report.
---     No verification needed: the item is published at once as 'found'
---     (the staff member physically holds it). The insert trigger writes the
---     first log row (old_status empty, new_status found, admin_id = staff).
---     Returns the new item ID, e.g. TM-26007.
-create or replace function admin_create_found_item(
-        p_item_name text,
-        p_description text,
-        p_photo_urls text [],
-        p_location text,
-        p_occurred_at timestamptz,
-        p_admin_id bigint
-    ) returns text language plpgsql as $$
-declare v_id text;
-begin
-insert into items (
+-- 8G. ADMIN CREATES REPORT DIRECTLY
+-- Supports both found and lost.
+-- No pending verification.
+-- The initial status log is created by the trigger.
+CREATE OR REPLACE FUNCTION admin_create_item(
+        p_report_type report_type,
+        p_item_name TEXT,
+        p_description TEXT,
+        p_photo_urls TEXT [],
+        p_location TEXT,
+        p_occurred_at TIMESTAMPTZ,
+        p_owner_id BIGINT,
+        p_finder_id BIGINT,
+        p_reporter_name TEXT,
+        p_reporter_phone TEXT,
+        p_admin_id BIGINT
+    ) RETURNS TEXT LANGUAGE plpgsql AS $$
+DECLARE v_id TEXT;
+v_initial_status item_status;
+BEGIN IF p_report_type IS NULL THEN RAISE EXCEPTION 'Report type is required';
+END IF;
+IF NULLIF(TRIM(p_item_name), '') IS NULL THEN RAISE EXCEPTION 'Item name is required';
+END IF;
+IF p_report_type = 'lost'
+AND p_finder_id IS NOT NULL THEN RAISE EXCEPTION 'Lost reports cannot have finder_id';
+END IF;
+IF p_report_type = 'found'
+AND p_owner_id IS NOT NULL THEN RAISE EXCEPTION 'Found reports cannot have owner_id';
+END IF;
+IF COALESCE(CARDINALITY(p_photo_urls), 0) > 3 THEN RAISE EXCEPTION 'Maximum 3 item photos are allowed';
+END IF;
+v_initial_status := CASE
+    WHEN p_report_type = 'found' THEN 'found'::item_status
+    ELSE 'lost'::item_status
+END;
+INSERT INTO items (
         status,
         report_type,
         item_name,
@@ -399,61 +455,79 @@ insert into items (
         photo_urls,
         location,
         occurred_at,
+        owner_id,
+        finder_id,
+        reporter_name,
+        reporter_phone,
         created_by_admin_id
     )
-values (
-        'found',
-        'found',
-        p_item_name,
+VALUES (
+        v_initial_status,
+        p_report_type,
+        TRIM(p_item_name),
         p_description,
-        coalesce(p_photo_urls, '{}'),
+        COALESCE(p_photo_urls, '{}'),
         p_location,
-        coalesce(p_occurred_at, now()),
+        COALESCE(p_occurred_at, NOW()),
+        p_owner_id,
+        p_finder_id,
+        p_reporter_name,
+        p_reporter_phone,
         p_admin_id
     )
-returning id into v_id;
-return v_id;
-end;
+RETURNING id INTO v_id;
+RETURN v_id;
+END;
 $$;
--- 8g. Auto expire: found reports that stayed 'pending' for more than 7 days
---     become 'expired'. Lost reports are not affected. Logged with an empty
---     admin_id. Returns how many rows were expired.
-create or replace function expire_pending_reports() returns integer language plpgsql as $$
-declare v_count integer;
-begin with expired_rows as (
-    update items
-    set status = 'expired'
-    where status = 'pending'
-        and report_type = 'found'
-        and created_at < now() - interval '7 days'
-    returning id
+-- 8H. AUTOMATIC EXPIRATION
+-- BOTH found and lost pending reports expire after 7 days.
+CREATE OR REPLACE FUNCTION expire_pending_reports() RETURNS INTEGER LANGUAGE plpgsql AS $$
+DECLARE v_count INTEGER;
+BEGIN WITH expired_rows AS (
+    UPDATE items
+    SET status = 'expired'
+    WHERE status = 'pending'
+        AND created_at < NOW() - INTERVAL '7 days'
+    RETURNING id
 ),
-logged as (
-    insert into status_logs (item_id, old_status, new_status, admin_id)
-    select id,
-        'pending'::item_status,
-        'expired'::item_status,
-        null
-    from expired_rows
-    returning 1
+logged AS (
+    INSERT INTO status_logs (
+            item_id,
+            old_status,
+            new_status,
+            admin_id,
+            change_reason
+        )
+    SELECT id,
+        'pending',
+        'expired',
+        NULL,
+        'Tidak diproses dalam 7 hari'
+    FROM expired_rows
+    RETURNING 1
 )
-select count(*) into v_count
-from logged;
-return v_count;
-end;
+SELECT COUNT(*) INTO v_count
+FROM logged;
+RETURN v_count;
+END;
 $$;
--- Scheduling option in Supabase (pg_cron), every day at 01:00 UTC.
--- Alternative: call supabase.rpc('expire_pending_reports') from node-cron
--- in the backend.
--- create extension if not exists pg_cron;
--- select cron.schedule('expire-pending-reports', '0 1 * * *', 'select expire_pending_reports()');
--- ---------------------------------------------------------------------
--- 9. Views
--- ---------------------------------------------------------------------
--- 9a. Public dashboard (user "Beranda"): only Found + Lost items, without
---     reporter name/phone or staff identity.
-create view dashboard_items as
-select id,
+-- Schedule once daily with pg_cron if available.
+-- Alternative: call through node-cron in backend.
+--
+-- CREATE EXTENSION IF NOT EXISTS pg_cron;
+--
+-- SELECT cron.schedule(
+--     'expire-pending-reports',
+--     '0 1 * * *',
+--     'SELECT expire_pending_reports()'
+-- );
+-- =====================================================================
+-- 9. VIEWS
+-- =====================================================================
+-- 9A. PUBLIC DASHBOARD
+-- Only published items. No reporter identity.
+CREATE VIEW dashboard_items AS
+SELECT id,
     status,
     report_type,
     item_name,
@@ -462,14 +536,14 @@ select id,
     location,
     occurred_at,
     published_at
-from items
-where status in ('found', 'lost');
--- 9b. Admin item list/detail: includes reporter info. Reporter shows
---     "Petugas" and NIM/phone show "-" when staff entered the item directly.
---     The backend filters by status (Dashboard Admin: found + lost,
---     Kelola Laporan: pending).
-create view admin_items as
-select i.id,
+FROM items
+WHERE status IN ('found', 'lost');
+-- 9B. ADMIN ITEMS
+-- Backend filters:
+-- Dashboard Admin: found/lost
+-- Kelola Laporan: pending
+CREATE VIEW admin_items AS
+SELECT i.id,
     i.status,
     i.report_type,
     i.item_name,
@@ -480,16 +554,52 @@ select i.id,
     i.published_at,
     i.created_at,
     i.updated_at,
-    coalesce(i.reporter_name, u.name, 'Petugas') as reporter_name,
-    coalesce(u.nim, '-') as reporter_nim,
-    coalesce(i.reporter_phone, '-') as reporter_phone,
-    i.created_by_admin_id
-from items i
-    left join dummy_users u on u.id = coalesce(i.owner_id, i.finder_id);
--- 9c. "Barang Diambil" list + detail. "Identitas" on the detail page =
---     description. Foto KTM/KTP = id_photo_url (may be empty).
-create view admin_claimed_items as
-select i.id,
+    COALESCE(i.reporter_name, u.name, 'Petugas') AS reporter_name,
+    COALESCE(u.nim, '-') AS reporter_nim,
+    COALESCE(i.reporter_phone, '-') AS reporter_phone,
+    i.owner_id,
+    i.finder_id,
+    i.created_by_admin_id,
+    i.rejection_reason
+FROM items i
+    LEFT JOIN dummy_users u ON u.id = COALESCE(i.owner_id, i.finder_id);
+-- 9C. USER REPORTS
+-- Includes pending, found, lost, claimed, rejected, expired.
+-- Backend MUST filter by logged-in dummy_users.id.
+-- Also exposes the latest status change reason.
+CREATE VIEW user_reports AS
+SELECT i.id,
+    i.status,
+    i.report_type,
+    i.item_name,
+    i.description,
+    i.photo_urls,
+    i.location,
+    i.occurred_at,
+    i.published_at,
+    i.created_at,
+    i.updated_at,
+    i.owner_id,
+    i.finder_id,
+    i.rejection_reason,
+    latest_log.change_reason AS latest_status_reason,
+    latest_log.changed_at AS latest_status_changed_at
+FROM items i
+    LEFT JOIN LATERAL (
+        SELECT l.change_reason,
+            l.changed_at
+        FROM status_logs l
+        WHERE l.item_id = i.id
+        ORDER BY l.changed_at DESC,
+            l.id DESC
+        LIMIT 1
+    ) latest_log ON TRUE
+WHERE i.owner_id IS NOT NULL
+    OR i.finder_id IS NOT NULL;
+-- 9D. CLAIMED ITEMS
+-- Identity and item description are separate.
+CREATE VIEW admin_claimed_items AS
+SELECT i.id,
     i.item_name,
     i.description,
     i.photo_urls,
@@ -498,70 +608,123 @@ select i.id,
     h.claimant_phone,
     h.id_photo_url,
     h.handed_over_at,
-    a.name as admin_name
-from handovers h
-    join items i on i.id = h.item_id
-    join admins a on a.id = h.admin_id;
--- 9d. "Status Log" page (button on Dashboard Admin). Includes rejected and
---     expired items, which are not shown anywhere else.
-create view admin_status_logs as
-select l.id,
+    a.name AS admin_name
+FROM handovers h
+    JOIN items i ON i.id = h.item_id
+    JOIN admins a ON a.id = h.admin_id;
+-- 9E. STATUS LOGS
+-- Includes rejected and expired items.
+CREATE VIEW admin_status_logs AS
+SELECT l.id,
     l.item_id,
     i.item_name,
     i.report_type,
     l.old_status,
     l.new_status,
     l.admin_id,
-    case
-        when l.admin_id is not null then a.name
-        when l.old_status is null then 'Pengguna'
-        else 'Sistem'
-    end as changed_by,
+    CASE
+        WHEN l.admin_id IS NOT NULL THEN a.name
+        WHEN l.old_status IS NULL THEN 'Pengguna'
+        ELSE 'Sistem'
+    END AS changed_by,
+    l.change_reason,
     l.changed_at
-from status_logs l
-    join items i on i.id = l.item_id
-    left join admins a on a.id = l.admin_id;
--- ---------------------------------------------------------------------
--- 10. Security (RLS)
--- Login uses username/NIM + password from our own tables (not Supabase
--- Auth), so auth.uid() is not available. Therefore:
---  - RLS is enabled on all tables WITHOUT policies -> anon/authenticated
---    are denied.
---  - Tables and views are reached only through the backend (service_role
---    key), and the backend must filter data per user (a student may only
---    see their own reports).
---  - Only dashboard_items is readable by anon/authenticated (the view runs
---    with its owner's rights, so RLS does not block it).
---  - Admin views and functions are closed to anon/authenticated.
--- DO NOT put the service_role key in frontend code.
--- ---------------------------------------------------------------------
-alter table admins enable row level security;
-alter table dummy_users enable row level security;
-alter table items enable row level security;
-alter table handovers enable row level security;
-alter table status_logs enable row level security;
-revoke all on dashboard_items,
+FROM status_logs l
+    JOIN items i ON i.id = l.item_id
+    LEFT JOIN admins a ON a.id = l.admin_id;
+-- =====================================================================
+-- 10. SECURITY AND PRIVILEGES
+-- =====================================================================
+-- Application authentication uses custom JWT.
+-- No Supabase Auth / auth.uid().
+ALTER TABLE admins ENABLE ROW LEVEL SECURITY;
+ALTER TABLE dummy_users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+ALTER TABLE handovers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE status_logs ENABLE ROW LEVEL SECURITY;
+-- No direct table access for frontend roles.
+REVOKE ALL ON admins,
+dummy_users,
+items,
+handovers,
+status_logs
+FROM PUBLIC,
+    anon,
+    authenticated;
+-- Backend service_role access.
+GRANT ALL ON admins,
+    dummy_users,
+    items,
+    handovers,
+    status_logs TO service_role;
+GRANT USAGE,
+    SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
+-- Views are backend-only.
+REVOKE ALL ON dashboard_items,
 admin_items,
+user_reports,
 admin_claimed_items,
 admin_status_logs
-from public,
+FROM PUBLIC,
     anon,
     authenticated;
-grant select on dashboard_items to anon,
-    authenticated;
-revoke execute on all functions in schema public
-from public,
+GRANT SELECT ON dashboard_items,
+    admin_items,
+    user_reports,
+    admin_claimed_items,
+    admin_status_logs TO service_role;
+-- Restrict function execution.
+REVOKE EXECUTE ON ALL FUNCTIONS IN SCHEMA public
+FROM PUBLIC,
     anon,
     authenticated;
--- ---------------------------------------------------------------------
--- 11. (Optional) Sample data. Remove the comment marks to try it.
--- In Supabase, pgcrypto lives in the "extensions" schema.
--- ---------------------------------------------------------------------
--- create extension if not exists pgcrypto with schema extensions;
---
--- insert into admins (username, name, phone, password_hash)
--- values ('admin1', 'Officer One', '081234567890', extensions.crypt('admin123', extensions.gen_salt('bf')));
---
--- insert into dummy_users (name, nim, password_hash)
--- values ('Budi Santoso', '202110370311001', extensions.crypt('123456', extensions.gen_salt('bf'))),
---        ('Siti Aminah',  '202110370311002', extensions.crypt('123456', extensions.gen_salt('bf')));
+GRANT EXECUTE ON FUNCTION publish_item(TEXT, BIGINT) TO service_role;
+GRANT EXECUTE ON FUNCTION reject_item(TEXT, BIGINT, TEXT) TO service_role;
+GRANT EXECUTE ON FUNCTION remove_item(TEXT, BIGINT, TEXT) TO service_role;
+GRANT EXECUTE ON FUNCTION mark_item_found(TEXT, BIGINT) TO service_role;
+GRANT EXECUTE ON FUNCTION mark_item_lost(TEXT, BIGINT) TO service_role;
+GRANT EXECUTE ON FUNCTION claim_item(TEXT, TEXT, TEXT, TEXT, TEXT, BIGINT) TO service_role;
+GRANT EXECUTE ON FUNCTION admin_create_item(
+        report_type,
+        TEXT,
+        TEXT,
+        TEXT [],
+        TEXT,
+        TIMESTAMPTZ,
+        BIGINT,
+        BIGINT,
+        TEXT,
+        TEXT,
+        BIGINT
+    ) TO service_role;
+GRANT EXECUTE ON FUNCTION expire_pending_reports() TO service_role;
+-- =====================================================================
+-- 11. OPTIONAL SAMPLE DATA
+-- =====================================================================
+-- CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+-- INSERT INTO admins (
+--     username, name, phone, password_hash
+-- )
+-- VALUES (
+--     'admin1',
+--     'Officer One',
+--     '081234567890',
+--     extensions.crypt('admin123', extensions.gen_salt('bf'))
+-- );
+-- INSERT INTO dummy_users (
+--     name, nim, password_hash
+-- )
+-- VALUES
+-- (
+--     'Budi Santoso',
+--     '202110001',
+--     extensions.crypt('123456', extensions.gen_salt('bf'))
+-- ),
+-- (
+--     'Siti Aminah',
+--     '202110002',
+--     extensions.crypt('123456', extensions.gen_salt('bf'))
+-- );
+-- =====================================================================
+-- END OF TEMU.IN DATABASE SCHEMA
+-- =====================================================================
